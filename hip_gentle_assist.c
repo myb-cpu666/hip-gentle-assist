@@ -166,6 +166,7 @@ static void fsm_enter_cooldown(hip_gentle_fsm_t *fsm, hip_gentle_afo_t *afo, dou
     fsm->peak_fade_s = 0.0f;
     fsm->phase_override_valid = false;
     fsm->dir_sign = 0.0f;
+    fsm->amp_tier = 0U;
     fsm->recent_peak_rad = 0.0f;
     fsm->phase_amp_filt_rad = 0.0f;
     fsm->scale_energy = 1.0f;
@@ -220,7 +221,7 @@ static float observe_half_period(hip_gentle_fsm_t *fsm, int sign)
         else
             fsm->short_halves = 0;
         if (eff_ref >= HIP_GENTLE_EARLY_STOP_MIN_REF_DEG &&
-            peak < HIP_GENTLE_EARLY_STOP_MAX_PEAK_DEG &&
+            peak < HIP_GENTLE_COLLAPSE_MAX_PEAK_DEG &&
             peak < HIP_GENTLE_COLLAPSE_PEAK_RATIO * eff_ref)
             ++fsm->collapse_halves;
         else
@@ -584,10 +585,17 @@ static bool peak_expired(hip_gentle_fsm_t *f, float elapsed, float dt)
     return false;
 }
 
-static float amplitude_confidence(float amplitude_rad, float min_rad, float full_rad)
+static float amp_tier_scale(uint8_t tier)
 {
-    float u = clampf((amplitude_rad - min_rad) / fmaxf(full_rad - min_rad, 1e-4f), 0.0f, 1.0f);
-    return 0.5f * (1.0f - cosf(HIP_PI * u));
+    return tier ? HIP_GENTLE_AMP_HIGH_SCALE : HIP_GENTLE_AMP_LOW_SCALE;
+}
+
+static uint8_t update_amp_tier(uint8_t cur_tier, float amp_rad,
+                               float down_rad, float up_rad)
+{
+    if (cur_tier == 0U)
+        return amp_rad >= up_rad ? 1U : 0U;
+    return amp_rad < down_rad ? 0U : 1U;
 }
 
 /* 速度仅来自双髋角差；锁相因子、幅值置信度和退缩包络各自有独立时间常数。 */
@@ -616,17 +624,25 @@ static void update_supervisors(hip_gentle_assist_t *s, float y_deg, float dt)
     float abs_y_rad = fabsf(y_deg) * HIP_DEG_TO_RAD;
     if (abs_y_rad > f->recent_peak_rad)
         f->recent_peak_rad = abs_y_rad;
-    float eff_amp_rad = amp_afo;
-    if (f->recent_peak_rad > 0.0f) {
-        eff_amp_rad = (f->state == HIP_GENTLE_LOCK_IN)
-            ? fmaxf(amp_afo, f->recent_peak_rad)
-            : fminf(amp_afo, f->recent_peak_rad);
+    float tier_amp_rad;
+    if (f->state == HIP_GENTLE_STEADY && f->last_peak_deg[0] > 0.0f && f->last_peak_deg[1] > 0.0f) {
+        tier_amp_rad = 0.5f * (f->last_peak_deg[0] + f->last_peak_deg[1]) * HIP_DEG_TO_RAD;
+    } else if (f->state == HIP_GENTLE_STEADY && (f->last_peak_deg[0] > 0.0f || f->last_peak_deg[1] > 0.0f)) {
+        tier_amp_rad = fmaxf(f->last_peak_deg[0], f->last_peak_deg[1]) * HIP_DEG_TO_RAD;
+    } else {
+        tier_amp_rad = f->recent_peak_rad > 0.0f ? f->recent_peak_rad : amp_afo;
     }
-    float confidence = amplitude_confidence(eff_amp_rad,
-                                            s->parameters.amp_scale_min_rad,
-                                            s->parameters.amp_scale_full_rad);
-    float amp_tau = confidence > f->amp_confidence ? HIP_GENTLE_AMP_CONF_RISE_TAU_S : HIP_GENTLE_AMP_CONF_FALL_TAU_S;
-    f->amp_confidence += dt / (amp_tau + dt) * (confidence - f->amp_confidence);
+    f->amp_tier = update_amp_tier(f->amp_tier, tier_amp_rad,
+                                  s->parameters.amp_scale_min_rad,
+                                  s->parameters.amp_scale_full_rad);
+    float confidence = amp_tier_scale(f->amp_tier);
+    if (confidence < f->amp_confidence && s->parameters.amp_zero_cross_latch) {
+        /* 过零锁存开启时，档位降档直接落到低档倍率，避免 0.06 s 滤波留下中间过渡半步；波形过零才锁存输出，无波内跳变 */
+        f->amp_confidence = confidence;
+    } else {
+        float amp_tau = confidence > f->amp_confidence ? HIP_GENTLE_AMP_CONF_RISE_TAU_S : HIP_GENTLE_AMP_CONF_FALL_TAU_S;
+        f->amp_confidence += dt / (amp_tau + dt) * (confidence - f->amp_confidence);
+    }
 
     /* 相平面瞬时步幅能量比：正常行走与叉腿停顿保持 ~1.0，停步减速时在最后半步即平滑减幅 */
     if (f->state == HIP_GENTLE_STEADY) {
@@ -668,9 +684,10 @@ static void fsm_enter_lock_in(hip_gentle_assist_t *s, double now, float quarter_
     f->dir_sign = sign * 0.5f;
     f->lockin_gain = 0.5f;
     f->recent_peak_rad = fmaxf(0.0f, peak_deg) * HIP_DEG_TO_RAD;
-    f->amp_confidence = amplitude_confidence(f->recent_peak_rad,
-                                             s->parameters.amp_scale_min_rad,
-                                             s->parameters.amp_scale_full_rad);
+    f->amp_tier = update_amp_tier(0U, f->recent_peak_rad,
+                                  s->parameters.amp_scale_min_rad,
+                                  s->parameters.amp_scale_full_rad);
+    f->amp_confidence = amp_tier_scale(f->amp_tier);
     f->phase_amp_filt_rad = f->recent_peak_rad;
     f->abrupt_shrink_resonance = false;
     f->collapse_halves = 0U;
@@ -809,6 +826,7 @@ static void fsm_handle_steady(hip_gentle_assist_t *s, float y_deg, double now, f
             float peak_deg = base == 0U ? f->seed_peak_pos : -f->seed_peak_neg;
             f->recent_peak_rad = fmaxf(0.0f, peak_deg) * HIP_DEG_TO_RAD;
             unsigned ref_side = base == 0U ? 0U : 1U;
+            float prev_same_peak = f->last_peak_deg[ref_side];
             float ref_peak = fmaxf(f->reference_peak_deg[ref_side], f->last_peak_deg[ref_side]);
             float expected_phase = base == 0U ? HIP_HALF_PI : HIP_THREE_HALF_PI;
             float phase_err_deg = wrap_pm_pi(a->phi[0] - expected_phase) * HIP_RAD_TO_DEG;
@@ -828,6 +846,22 @@ static void fsm_handle_steady(hip_gentle_assist_t *s, float y_deg, double now, f
                 f->early_peak_armed = false;
                 if (peak_deg > HIP_GENTLE_START_THRESHOLD_DEG)
                     f->last_peak_deg[ref_side] = peak_deg;
+            }
+            /* 高档检测到同侧较上次明显缩步且低于降档阈值时，一步快降并同步夹紧对侧陈旧大峰值，防止左右不对称乒乓同时避免等两步 */
+            float down_deg = s->parameters.amp_scale_min_rad * HIP_RAD_TO_DEG;
+            if (f->amp_tier == 1U &&
+                peak_deg > HIP_GENTLE_START_THRESHOLD_DEG &&
+                peak_deg < down_deg &&
+                prev_same_peak > 0.0f &&
+                (prev_same_peak - peak_deg) >= HIP_GENTLE_AMP_FAST_DOWN_DROP_DEG) {
+                f->amp_tier = 0U;
+                if (s->parameters.amp_zero_cross_latch)
+                    f->amp_confidence = amp_tier_scale(0U);
+                if (f->last_peak_deg[ref_side] <= 0.0f || peak_deg < f->last_peak_deg[ref_side])
+                    f->last_peak_deg[ref_side] = peak_deg;
+                unsigned opp_side = 1U - ref_side;
+                if (f->last_peak_deg[opp_side] > down_deg)
+                    f->last_peak_deg[opp_side] = down_deg;
             }
             if (s->parameters.sync_peak_amplitude && f->peak_pos_seen && f->peak_neg_seen) {
                 float dc = 0.5f*(f->seed_peak_pos + f->seed_peak_neg);
@@ -1053,6 +1087,7 @@ static void update_torque(hip_gentle_assist_t *s, float y_deg, float dt)
         t->release_rate_nm_s = fminf(fabsf(t->carrier_nm) / HIP_GENTLE_EXIT_RAMP_S, HIP_GENTLE_TORQUE_SLEW_NM_S);
     if (!active || t->release_rate_nm_s > 0.0f) {
         t->ramp_inner = t->ramp_outer = t->target_nm = 0.0f;
+        t->energy_scale_latched = 1.0f;
         t->amp_scale_valid = false;
         t->prev_wave_shape = 0.0f;
         ramp_to(&t->carrier_nm, 0.0f, t->release_rate_nm_s * dt);
@@ -1074,14 +1109,21 @@ static void update_torque(hip_gentle_assist_t *s, float y_deg, float dt)
     if (fsm->phase_override_valid && inner * fsm->dir_sign > 0.0f)
         inner = 0.0f;
     float carrier = inner * t->ramp_outer;
-    if (!t->amp_scale_valid || !p->amp_zero_cross_latch || t->prev_wave_shape * shape <= 0.0f) {
+    bool wave_zero_cross = !t->amp_scale_valid || t->prev_wave_shape * shape <= 0.0f;
+    if (wave_zero_cross || !p->amp_zero_cross_latch)
         t->amp_scale_latched = fsm->amp_confidence;
+    if (wave_zero_cross) {
+        t->energy_scale_latched = fsm->scale_energy;
         t->amp_scale_valid = true;
+    } else if (fabsf(shape) < fabsf(t->prev_wave_shape)) {
+        /* 单峰保形：上升沿冻结能量缩放倍率防波内V形陷波，下降沿仅单调向下跟随用于停步尾段卸力 */
+        t->energy_scale_latched = fminf(t->energy_scale_latched, fsm->scale_energy);
     }
     t->prev_wave_shape = shape;
     if (p->supervision_scale) {
         float amp_scale = p->amp_zero_cross_latch ? t->amp_scale_latched : fsm->amp_confidence;
-        carrier *= fsm->scale_timeout * amp_scale * fsm->scale_energy; // 本机保留小幅、相平面能量塌缩与超时保护
+        float combined_amp_scale = fminf(amp_scale, t->energy_scale_latched);
+        carrier *= fsm->scale_timeout * combined_amp_scale; // 本机保留小幅、相平面能量塌缩与超时保护（单峰保形且不与低档双重叠加）
         if (p->reversal_envelope) carrier *= fsm->scale_env;
     }
     t->target_nm = clampf(carrier, -p->gear_limit_nm, p->gear_limit_nm);
@@ -1104,8 +1146,8 @@ void hip_gentle_default_parameters(hip_gentle_parameters_t *p)
         .extended_timing = HIP_GENTLE_DEFAULT_EXTENDED_TIMING,
         .geometric_phase_pull = HIP_GENTLE_DEFAULT_GEO_PHASE_PULL,
         .reversal_envelope = HIP_GENTLE_DEFAULT_REVERSAL_ENV,
-        .amp_scale_min_rad = HIP_GENTLE_AMP_SCALE_MIN_DEG * HIP_DEG_TO_RAD,
-        .amp_scale_full_rad = HIP_GENTLE_AMP_SCALE_FULL_DEG * HIP_DEG_TO_RAD,
+        .amp_scale_min_rad = HIP_GENTLE_AMP_LOW_DOWN_DEG * HIP_DEG_TO_RAD,
+        .amp_scale_full_rad = HIP_GENTLE_AMP_HIGH_UP_DEG * HIP_DEG_TO_RAD,
         .amp_zero_cross_latch = HIP_GENTLE_AMP_ZERO_CROSS_LATCH,
         .early_stop_enable = HIP_GENTLE_EARLY_STOP_ENABLE,
     };
