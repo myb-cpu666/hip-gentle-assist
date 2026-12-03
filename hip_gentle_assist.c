@@ -144,8 +144,12 @@ static void afo_sync_phase(hip_gentle_assist_t *s, float target, float signal_ra
 
 static void fsm_reset_to_idle(hip_gentle_fsm_t *fsm, hip_gentle_afo_t *afo, double now)
 {
+    double saved_early_stop_ts = fsm->early_stop_ts;
+    bool saved_early_stop_valid = fsm->early_stop_ts_valid;
     afo_reset(afo);
     memset(fsm, 0, sizeof(*fsm));
+    fsm->early_stop_ts = saved_early_stop_ts;
+    fsm->early_stop_ts_valid = saved_early_stop_valid;
     fsm->state = HIP_GENTLE_IDLE;
     fsm->evt = fsm->prev_evt = 8;
     fsm->evt_ts[8] = fsm->state_enter_ts = now;
@@ -179,6 +183,9 @@ static void fsm_enter_cooldown(hip_gentle_fsm_t *fsm, hip_gentle_afo_t *afo, dou
     fsm->last_peak_deg[0] = fsm->last_peak_deg[1] = 0.0f;
     fsm->cooldown_min_s = 0.0f;
     fsm->state_enter_ts = now;
+    fsm->cd_half_start_ts = now;
+    fsm->cd_half_peak_deg = 0.0f;
+    fsm->cd_good_halves = 0U;
 }
 
 /* 8→0/4 是跨越起步阈值，不能用作真实过零点。直接在角差采样间插值，
@@ -197,6 +204,7 @@ static float observe_half_period(hip_gentle_fsm_t *fsm, int sign)
 {
     unsigned side = sign < 0;
     fsm->abrupt_shrink_resonance = false;
+    fsm->last_observed_peak_deg = 0.0f;
     if (!fsm->observed_zero_valid[side]) return 0.0f;
     float measured = 0.0f;
     double cross = fsm->observed_zero_ts[side];
@@ -204,6 +212,7 @@ static float observe_half_period(hip_gentle_fsm_t *fsm, int sign)
         measured = (float)(cross - fsm->half_start_ts);
         /* 过正零点刚完成负半波，过负零点刚完成正半波。 */
         float peak = sign > 0 ? -fsm->seed_peak_neg : fsm->seed_peak_pos;
+        fsm->last_observed_peak_deg = peak;
         unsigned ref_idx = sign > 0 ? 1U : 0U;
         float *reference = &fsm->reference_peak_deg[ref_idx];
         float eff_ref = fmaxf(*reference, fsm->last_peak_deg[ref_idx]);
@@ -547,12 +556,19 @@ static void backfill_first_half(hip_gentle_fsm_t *f, unsigned base)
     }
 }
 
-static float bounded_anchor(float omega, float half_period)
+static float bounded_anchor(float omega, float half_period, float max_ratio)
 {
     float measured = clampf(HIP_PI / half_period,
                             HIP_GENTLE_AFO_ANCHOR_MIN_RATIO * omega,
-                            HIP_GENTLE_AFO_ANCHOR_MAX_RATIO * omega);
-    return clampf(0.5f*(omega + measured), HIP_GENTLE_AFO_MIN_OMEGA_RAD_S, HIP_GENTLE_AFO_MAX_OMEGA_RAD_S);
+                            max_ratio * omega);
+    return clampf(omega + HIP_GENTLE_AFO_ANCHOR_WEIGHT * (measured - omega),
+                  HIP_GENTLE_AFO_MIN_OMEGA_RAD_S, HIP_GENTLE_AFO_MAX_OMEGA_RAD_S);
+}
+
+static float anchor_max_ratio(float peak_deg, float ref_deg)
+{
+    return peak_deg >= HIP_GENTLE_AFO_ANCHOR_SHRINK_RATIO * fmaxf(ref_deg, 1.0f)
+        ? HIP_GENTLE_AFO_ANCHOR_MAX_RATIO : HIP_GENTLE_AFO_ANCHOR_SHRINK_MAX_RATIO;
 }
 
 static void recover_timeout(hip_gentle_fsm_t *f, float dt)
@@ -632,9 +648,15 @@ static void update_supervisors(hip_gentle_assist_t *s, float y_deg, float dt)
     } else {
         tier_amp_rad = f->recent_peak_rad > 0.0f ? f->recent_peak_rad : amp_afo;
     }
+    uint8_t prev_amp_tier = f->amp_tier;
     f->amp_tier = update_amp_tier(f->amp_tier, tier_amp_rad,
                                   s->parameters.amp_scale_min_rad,
                                   s->parameters.amp_scale_full_rad);
+    if (prev_amp_tier == 1U && f->amp_tier == 0U) {
+        float down_deg = s->parameters.amp_scale_min_rad * HIP_RAD_TO_DEG;
+        if (f->reference_peak_deg[0] > down_deg) f->reference_peak_deg[0] = down_deg;
+        if (f->reference_peak_deg[1] > down_deg) f->reference_peak_deg[1] = down_deg;
+    }
     float confidence = amp_tier_scale(f->amp_tier);
     if (confidence < f->amp_confidence && s->parameters.amp_zero_cross_latch) {
         /* 过零锁存开启时，档位降档直接落到低档倍率，避免 0.06 s 滤波留下中间过渡半步；波形过零才锁存输出，无波内跳变 */
@@ -654,7 +676,9 @@ static void update_supervisors(hip_gentle_assist_t *s, float y_deg, float dt)
             ? HIP_GENTLE_ENERGY_AMP_RISE_TAU_S : HIP_GENTLE_ENERGY_AMP_FALL_TAU_S;
         f->phase_amp_filt_rad += dt / (r_tau + dt) * (r_inst - f->phase_amp_filt_rad);
         unsigned cur_side = f->evt < 4 ? 0U : 1U;
-        float side_ref_rad = fmaxf(f->reference_peak_deg[cur_side], f->last_peak_deg[cur_side]) * HIP_DEG_TO_RAD;
+        float side_ref_deg = f->last_peak_deg[cur_side] > 0.0f
+            ? f->last_peak_deg[cur_side] : f->reference_peak_deg[cur_side];
+        float side_ref_rad = side_ref_deg * HIP_DEG_TO_RAD;
         float ref_r = fmaxf(fmaxf(amp_afo, side_ref_rad), HIP_GENTLE_ENERGY_MIN_REF_DEG * HIP_DEG_TO_RAD);
         float rho = f->phase_amp_filt_rad / ref_r;
         float u_rho = clampf((rho - HIP_GENTLE_ENERGY_RATIO_LO) /
@@ -747,7 +771,7 @@ static void fsm_handle_lock_in(hip_gentle_assist_t *s, float y_deg, double now, 
         /* 保护所用的真实过零记录与四槽合成历史分开；合成时间不计为真实步幅。 */
         observe_half_period(f, -sign);
         f->half_period_s = clampf(2.0f*(float)(now-f->evt_ts[crest]), HIP_GENTLE_MIN_HALF_PERIOD_S, HIP_GENTLE_MAX_HALF_PERIOD_S);
-        float omega = bounded_anchor(s->afo.omega, f->half_period_s);
+        float omega = bounded_anchor(s->afo.omega, f->half_period_s, HIP_GENTLE_AFO_ANCHOR_MAX_RATIO);
         afo_hot_start(s, omega, peak_deg*HIP_DEG_TO_RAD, sign>0 ? HIP_PI : 0.0f, y_deg*HIP_DEG_TO_RAD);
         backfill_first_half(f, base);
         f->state = HIP_GENTLE_STEADY;
@@ -833,10 +857,15 @@ static void fsm_handle_steady(hip_gentle_assist_t *s, float y_deg, double now, f
             bool early_lead = phase_err_deg < -HIP_GENTLE_EARLY_STOP_PHASE_LEAD_DEG ||
                               (peak_deg < HIP_GENTLE_EARLY_STOP_SEVERE_RATIO * ref_peak &&
                                phase_err_deg < -HIP_GENTLE_EARLY_STOP_SEVERE_LEAD_DEG);
+            bool early_peak_shrink =
+                (peak_deg < HIP_GENTLE_EARLY_STOP_SOFT_PEAK_DEG &&
+                 peak_deg < HIP_GENTLE_EARLY_STOP_PEAK_RATIO * ref_peak) ||
+                (peak_deg < HIP_GENTLE_EARLY_STOP_MAX_PEAK_DEG &&
+                 peak_deg < HIP_GENTLE_EARLY_STOP_HIGH_PEAK_RATIO * ref_peak);
             if (s->parameters.early_stop_enable &&
                 ref_peak >= HIP_GENTLE_EARLY_STOP_MIN_REF_DEG &&
-                peak_deg < HIP_GENTLE_EARLY_STOP_MAX_PEAK_DEG &&
-                peak_deg < HIP_GENTLE_EARLY_STOP_PEAK_RATIO * ref_peak &&
+                early_peak_shrink &&
+                (prev_same_peak <= 0.0f || peak_deg < HIP_GENTLE_EARLY_STOP_PREV_RATIO * prev_same_peak) &&
                 early_lead) {
                 f->early_peak_armed = true;
                 f->early_peak_sign = base == 0U ? 1 : -1;
@@ -862,6 +891,15 @@ static void fsm_handle_steady(hip_gentle_assist_t *s, float y_deg, double now, f
                 unsigned opp_side = 1U - ref_side;
                 if (f->last_peak_deg[opp_side] > down_deg)
                     f->last_peak_deg[opp_side] = down_deg;
+                if (f->reference_peak_deg[0] > down_deg)
+                    f->reference_peak_deg[0] = down_deg;
+                if (f->reference_peak_deg[1] > down_deg)
+                    f->reference_peak_deg[1] = down_deg;
+            }
+            if (!f->early_peak_armed && peak_deg >= HIP_GENTLE_AFO_PEAK_ANCHOR_MIN_DEG && span > 0.0f) {
+                a->omega = bounded_anchor(a->omega, f->half_period_s,
+                                          anchor_max_ratio(peak_deg, f->reference_peak_deg[ref_side]));
+                afo_refresh_rates(a, &s->afo_gains, signal);
             }
             if (s->parameters.sync_peak_amplitude && f->peak_pos_seen && f->peak_neg_seen) {
                 float dc = 0.5f*(f->seed_peak_pos + f->seed_peak_neg);
@@ -881,17 +919,32 @@ static void fsm_handle_steady(hip_gentle_assist_t *s, float y_deg, double now, f
             if (body > 0 && lead > 0)
                 f->half_period_s = clampf(body+lead, HIP_GENTLE_MIN_HALF_PERIOD_S, HIP_GENTLE_MAX_HALF_PERIOD_S);
         } else if (f->prev_evt == ((f->evt+7)&7)) {
+            if (f->early_peak_armed && f->early_peak_deg > HIP_GENTLE_START_THRESHOLD_DEG)
+                f->last_peak_deg[f->early_peak_sign > 0 ? 0U : 1U] = f->early_peak_deg;
             f->early_peak_armed = false;
             float measured = observe_half_period(f, base == 0 ? 1 : -1);
             if (measured > 0) {
                 f->half_period_s = clampf(measured, HIP_GENTLE_MIN_HALF_PERIOD_S, HIP_GENTLE_MAX_HALF_PERIOD_S);
-                a->omega = bounded_anchor(a->omega, f->half_period_s);
+                float max_ref_deg = fmaxf(f->reference_peak_deg[0], f->reference_peak_deg[1]);
+                a->omega = bounded_anchor(a->omega, f->half_period_s,
+                                          anchor_max_ratio(f->recent_peak_rad * HIP_RAD_TO_DEG, max_ref_deg));
                 afo_refresh_rates(a, &s->afo_gains, signal);
                 if (f->abrupt_shrink_resonance ||
                     f->short_halves >= HIP_GENTLE_SHRINK_CONFIRM_HALVES ||
                     f->collapse_halves >= HIP_GENTLE_COLLAPSE_CONFIRM_HALVES) {
+                    bool clean_tiny_stop = f->abrupt_shrink_resonance &&
+                        f->short_halves < HIP_GENTLE_SHRINK_CONFIRM_HALVES &&
+                        f->collapse_halves < HIP_GENTLE_COLLAPSE_CONFIRM_HALVES &&
+                        f->last_observed_peak_deg < HIP_GENTLE_ABRUPT_STOP_PEAK_DEG;
                     fsm_enter_cooldown(f, a, now);
-                    f->reason = HIP_GENTLE_RESONANCE;
+                    if (clean_tiny_stop) {
+                        f->reason = HIP_GENTLE_QUIET;
+                        f->cooldown_min_s = HIP_GENTLE_EARLY_STOP_COOLDOWN_S;
+                        f->early_stop_ts = now;
+                        f->early_stop_ts_valid = true;
+                    } else {
+                        f->reason = HIP_GENTLE_RESONANCE;
+                    }
                     return;
                 }
             }
@@ -909,11 +962,19 @@ static void fsm_handle_steady(hip_gentle_assist_t *s, float y_deg, double now, f
     bool early_stop_hit = false;
     if (f->early_peak_armed) {
         float signed_y = (float)f->early_peak_sign * y_deg;
+        float expected_ep_phase = f->early_peak_sign > 0 ? HIP_HALF_PI : HIP_THREE_HALF_PI;
+        float ep_lag_deg = wrap_pm_pi(a->phi[0] - expected_ep_phase) * HIP_RAD_TO_DEG;
         if (signed_y > HIP_GENTLE_EARLY_STOP_PEAK_RATIO * f->early_peak_ref_deg ||
-            signed_y >= HIP_GENTLE_EARLY_STOP_MAX_PEAK_DEG) {
+            signed_y >= HIP_GENTLE_EARLY_STOP_MAX_PEAK_DEG ||
+            signed_y > f->early_peak_deg + HIP_GENTLE_EARLY_STOP_REBOUND_DEG) {
             f->early_peak_armed = false;
+        } else if (ep_lag_deg > HIP_GENTLE_EARLY_STOP_EXPIRE_LAG_DEG) {
+            f->early_peak_armed = false;
+            if (f->early_peak_deg > HIP_GENTLE_START_THRESHOLD_DEG)
+                f->last_peak_deg[f->early_peak_sign > 0 ? 0U : 1U] = f->early_peak_deg;
         } else if (signed_y < f->early_peak_deg - HIP_GENTLE_EARLY_STOP_FALL_DEG ||
-                   fsm_both_still_for(f, now, HIP_GENTLE_EARLY_STOP_STILL_S)) {
+                   (fabsf(y_deg) <= HIP_GENTLE_NARROW_STOP_DEG &&
+                    fsm_both_still_for(f, now, HIP_GENTLE_EARLY_STOP_STILL_S))) {
             early_stop_hit = true;
         }
     }
@@ -939,8 +1000,11 @@ static void fsm_handle_steady(hip_gentle_assist_t *s, float y_deg, double now, f
     if (cause != HIP_GENTLE_WAITING_CROSSING) {
         fsm_enter_cooldown(f, a, now);
         f->reason = cause;
-        if (early_stop_cooldown)
+        if (early_stop_cooldown) {
             f->cooldown_min_s = HIP_GENTLE_EARLY_STOP_COOLDOWN_S;
+            f->early_stop_ts = now;
+            f->early_stop_ts_valid = true;
+        }
     }
 }
 
@@ -997,7 +1061,19 @@ static void fsm_step(hip_gentle_assist_t *ctrl,
             } else if (crest) {
                 int sign = fsm->evt == 2 ? 1 : -1;
                 float peak = sign > 0 ? fsm->seed_peak_pos : -fsm->seed_peak_neg;
-                fsm_enter_lock_in(ctrl, now, landmark_span(fsm, fsm->evt-1, fsm->evt), peak, y_hip_deg, sign);
+                float rise_span = landmark_span(fsm, fsm->evt - 1, fsm->evt);
+                float half_p = fsm_calc_half_period(rise_span, HIP_GENTLE_START_THRESHOLD_DEG, peak);
+                bool es_rebound = fsm->early_stop_ts_valid &&
+                    (now - fsm->early_stop_ts) <= HIP_GENTLE_EARLY_STOP_REBOUND_GUARD_S &&
+                    (half_p < HIP_GENTLE_EARLY_STOP_REBOUND_MIN_HALF_S ||
+                     peak < HIP_GENTLE_EARLY_STOP_REBOUND_MIN_PEAK_DEG);
+                if (es_rebound) {
+                    fsm_enter_cooldown(fsm, afo, now);
+                    fsm->reason = HIP_GENTLE_QUIET;
+                    fsm->cooldown_min_s = HIP_GENTLE_EARLY_STOP_REBOUND_COOLDOWN_S;
+                } else {
+                    fsm_enter_lock_in(ctrl, now, rise_span, peak, y_hip_deg, sign);
+                }
             }
         }
         break;
@@ -1011,19 +1087,41 @@ static void fsm_step(hip_gentle_assist_t *ctrl,
         break;
 
     case HIP_GENTLE_COOLDOWN: {
-        /* 共振锁定等双腿真正停稳，不能用下一次弹性过零重新起步；普通退出也须等卸力归零再回 IDLE。 */
+        /* 共振锁定等双腿真正停稳，或零力矩冷却满最短保持后走出完整正常步态周期再解锁；普通退出支持相邻帧过零检测防快走跳过 0.5 deg 窗口。 */
         bool at_rest = fsm_both_static_for(fsm, now, HIP_GENTLE_COOLDOWN_STATIC_S);
         bool settled_neutral = at_rest && fabsf(y_hip_deg) <= HIP_GENTLE_IDLE_OFFSET_LIMIT_RAD * HIP_RAD_TO_DEG;
         bool torque_released = ctrl->torque.release_rate_nm_s == 0.0f &&
                                fabsf(ctrl->torque.carrier_nm) <= 1e-6f;
-        bool hold_done = (float)(now - fsm->state_enter_ts) + 1e-6f >= fsm->cooldown_min_s;
+        float cd_elapsed = (float)(now - fsm->state_enter_ts);
+        bool hold_done = cd_elapsed + 1e-6f >= fsm->cooldown_min_s;
+        bool crossed_zero = fsm->prev_y_valid &&
+            ((fsm->prev_y <= 0.0f && y_hip_deg > 0.0f) ||
+             (fsm->prev_y >= 0.0f && y_hip_deg < 0.0f));
+        bool at_zero = fabsf(y_hip_deg) < HIP_GENTLE_COOLDOWN_THRESHOLD_DEG || crossed_zero;
+        bool resonance_stride_recovered = false;
+        fsm->cd_half_peak_deg = fmaxf(fsm->cd_half_peak_deg, fabsf(y_hip_deg));
+        if (crossed_zero) {
+            float half_s = fsm->cd_half_start_ts >= 0.0 ? (float)(now - fsm->cd_half_start_ts) : 0.0f;
+            if (fsm->cd_half_peak_deg >= HIP_GENTLE_RESONANCE_RECOVER_PEAK_DEG &&
+                half_s >= HIP_GENTLE_RESONANCE_RECOVER_HALF_S) {
+                if (fsm->cd_good_halves < 255U) ++fsm->cd_good_halves;
+            } else {
+                fsm->cd_good_halves = 0U;
+            }
+            if (cd_elapsed + 1e-6f >= HIP_GENTLE_RESONANCE_RECOVER_HOLD_S &&
+                fsm->cd_good_halves >= HIP_GENTLE_RESONANCE_RECOVER_HALVES) {
+                resonance_stride_recovered = true;
+            }
+            fsm->cd_half_start_ts = now;
+            fsm->cd_half_peak_deg = fabsf(y_hip_deg);
+        }
         afo->enabled = false;
         fsm->phase_override_valid = false;
         fsm->dir_sign = 0.0f;
         if (torque_released &&
             (settled_neutral ||
-             (fsm->reason != HIP_GENTLE_RESONANCE && hold_done &&
-              fabsf(y_hip_deg) < HIP_GENTLE_COOLDOWN_THRESHOLD_DEG)))
+             (fsm->reason != HIP_GENTLE_RESONANCE && hold_done && at_zero) ||
+             (fsm->reason == HIP_GENTLE_RESONANCE && resonance_stride_recovered)))
             fsm_reset_to_idle(fsm, afo, now);
         break;
     }
@@ -1071,6 +1169,16 @@ double hip_gentle_waveform(double phase, double c, double d)
     return value;
 }
 
+/* 按步频自适应限幅上升沿斜率参考步幅：步行期钳制防上楼大峰值拖成三角波，快走/慢跑平滑放开保大步急停 */
+static float rise_slew_ref_cap_deg(float w_eff, float walk_max_deg)
+{
+    float uw = clampf((w_eff - HIP_GENTLE_RISE_SLEW_WALK_OMEGA_LO_RAD_S) /
+                      fmaxf(HIP_GENTLE_RISE_SLEW_WALK_OMEGA_HI_RAD_S -
+                            HIP_GENTLE_RISE_SLEW_WALK_OMEGA_LO_RAD_S, 1e-4f),
+                      0.0f, 1.0f);
+    return walk_max_deg + (HIP_GENTLE_RISE_SLEW_REF_RUN_MAX_DEG - walk_max_deg) * uw;
+}
+
 static void update_torque(hip_gentle_assist_t *s, float y_deg, float dt)
 {
     hip_gentle_torque_t *t = &s->torque;
@@ -1084,10 +1192,15 @@ static void update_torque(hip_gentle_assist_t *s, float y_deg, float dt)
     ramp_to(&t->resp_ramp, p->response, HIP_GENTLE_RESP_RAMP_RATE_S * dt);
     bool active = s->enabled && (fsm->state == HIP_GENTLE_LOCK_IN || fsm->state == HIP_GENTLE_STEADY);
     if (!active && t->ramp_inner > 0.0f)
-        t->release_rate_nm_s = fminf(fabsf(t->carrier_nm) / HIP_GENTLE_EXIT_RAMP_S, HIP_GENTLE_TORQUE_SLEW_NM_S);
+        t->release_rate_nm_s = fminf(fabsf(t->carrier_nm) / HIP_GENTLE_EXIT_RAMP_S, HIP_GENTLE_EXIT_SLEW_NM_S);
     if (!active || t->release_rate_nm_s > 0.0f) {
         t->ramp_inner = t->ramp_outer = t->target_nm = 0.0f;
         t->energy_scale_latched = 1.0f;
+        t->neg_work_scale = t->neg_work_latched = 1.0f;
+        t->neg_work_lobe_locked = false;
+        t->early_stop_fade_scale = 1.0f;
+        t->rise_vel_env_deg_s = 0.0f;
+        t->rise_start_scale = 1.0f;
         t->amp_scale_valid = false;
         t->prev_wave_shape = 0.0f;
         ramp_to(&t->carrier_nm, 0.0f, t->release_rate_nm_s * dt);
@@ -1110,24 +1223,112 @@ static void update_torque(hip_gentle_assist_t *s, float y_deg, float dt)
         inner = 0.0f;
     float carrier = inner * t->ramp_outer;
     bool wave_zero_cross = !t->amp_scale_valid || t->prev_wave_shape * shape <= 0.0f;
+    float prev_abs_shape = fabsf(t->prev_wave_shape);
     if (wave_zero_cross || !p->amp_zero_cross_latch)
         t->amp_scale_latched = fsm->amp_confidence;
     if (wave_zero_cross) {
         t->energy_scale_latched = fsm->scale_energy;
+        t->neg_work_scale = t->neg_work_latched = 1.0f;
+        t->neg_work_lobe_locked = false;
+        t->early_stop_fade_scale = 1.0f;
+        t->rise_vel_env_deg_s = 0.0f;
+        t->rise_start_scale = 1.0f;
+        if (fsm->state == HIP_GENTLE_STEADY && fabsf(shape) > 1e-6f) {
+            float y0_align = shape >= 0.0f ? y_deg : -y_deg;
+            float y0_trail = fmaxf(-y0_align, 0.0f);
+            unsigned prev_side = shape >= 0.0f ? 1U : 0U;
+            float w_eff0 = fmaxf(HIP_GENTLE_AFO_MIN_OMEGA_RAD_S,
+                                 s->afo.omega_filt > 1.0f ? s->afo.omega_filt : s->afo.omega);
+            float ref0_raw = fsm->last_peak_deg[prev_side] > 0.0f
+                ? fsm->last_peak_deg[prev_side] : fsm->reference_peak_deg[prev_side];
+            float ref0 = fminf(ref0_raw,
+                               rise_slew_ref_cap_deg(w_eff0, HIP_GENTLE_RISE_START_REF_WALK_MAX_DEG));
+            if (ref0 >= HIP_GENTLE_RISE_START_MIN_REF_DEG) {
+                float u0 = clampf((y0_trail / ref0 - HIP_GENTLE_RISE_START_RATIO_LO) /
+                                  fmaxf(HIP_GENTLE_RISE_START_RATIO_HI - HIP_GENTLE_RISE_START_RATIO_LO, 1e-4f),
+                                  0.0f, 1.0f);
+                t->rise_start_scale = u0 * u0;
+            }
+        }
         t->amp_scale_valid = true;
-    } else if (fabsf(shape) < fabsf(t->prev_wave_shape)) {
-        /* 单峰保形：上升沿冻结能量缩放倍率防波内V形陷波，下降沿仅单调向下跟随用于停步尾段卸力 */
-        t->energy_scale_latched = fminf(t->energy_scale_latched, fsm->scale_energy);
+    } else {
+        if (fabsf(shape) < prev_abs_shape) {
+            /* 单峰保形：上升沿冻结能量缩放倍率防波内V形陷波，下降沿仅单调向下跟随用于停步尾段卸力 */
+            t->energy_scale_latched = fminf(t->energy_scale_latched, fsm->scale_energy);
+        }
+        /* 在线负功兜底：按反向双髋角差速度平滑衰减；过零进入新半波自动复位为 1.0，保稳态正功且不引入波内陷波 */
+        float v_diff_rad = s->left_speed - s->right_speed;
+        float v_opp = fabsf(shape) > 0.02f ? (shape > 0.0f ? -v_diff_rad : v_diff_rad) : 0.0f;
+        float u_nw = clampf((v_opp - HIP_GENTLE_NEG_WORK_V_LO_RAD_S) /
+                            fmaxf(HIP_GENTLE_NEG_WORK_V_HI_RAD_S - HIP_GENTLE_NEG_WORK_V_LO_RAD_S, 1e-4f),
+                            0.0f, 1.0f);
+        float tgt_nw = 1.0f - (1.0f - HIP_GENTLE_NEG_WORK_SCALE_FLOOR) * (u_nw * u_nw * (3.0f - 2.0f * u_nw));
+        float nw_tau = tgt_nw > t->neg_work_scale ? HIP_GENTLE_NEG_WORK_RISE_TAU_S : HIP_GENTLE_NEG_WORK_FALL_TAU_S;
+        t->neg_work_scale += dt / (nw_tau + dt) * (tgt_nw - t->neg_work_scale);
+        if (v_opp > HIP_GENTLE_NEG_WORK_EMERG_V_RAD_S && fabsf(shape) >= prev_abs_shape)
+            t->neg_work_lobe_locked = true;
+        if (fabsf(shape) < prev_abs_shape || t->neg_work_lobe_locked)
+            t->neg_work_latched = fminf(t->neg_work_latched, t->neg_work_scale);
+        /* 仅在状态机已观测到真实早峰回落（early_peak_armed）时因果柔顺退力，绝不在腿仍向前迈步时提前猜停；解除挂起后平滑恢复 */
+        float ep_tgt = (fsm->state == HIP_GENTLE_STEADY && fsm->early_peak_armed) ? 0.0f : 1.0f;
+        float ep_tau = ep_tgt < t->early_stop_fade_scale ? HIP_GENTLE_EARLY_STOP_FADE_TAU_S
+                                                         : HIP_GENTLE_NEG_WORK_RISE_TAU_S;
+        t->early_stop_fade_scale += dt / (ep_tau + dt) * (ep_tgt - t->early_stop_fade_scale);
     }
     t->prev_wave_shape = shape;
+    float amp_scale_eff = 1.0f;
     if (p->supervision_scale) {
         float amp_scale = p->amp_zero_cross_latch ? t->amp_scale_latched : fsm->amp_confidence;
+        amp_scale_eff = amp_scale;
         float combined_amp_scale = fminf(amp_scale, t->energy_scale_latched);
-        carrier *= fsm->scale_timeout * combined_amp_scale; // 本机保留小幅、相平面能量塌缩与超时保护（单峰保形且不与低档双重叠加）
+        carrier *= fsm->scale_timeout * combined_amp_scale * t->neg_work_latched *
+                   t->early_stop_fade_scale; // 本机保留小幅、相平面能量塌缩、超时、在线负功及早峰因果退力
+        if (t->neg_work_lobe_locked && fabsf(carrier) > fabsf(t->carrier_nm))
+            carrier = copysignf(fabsf(t->carrier_nm), carrier);
         if (p->reversal_envelope) carrier *= fsm->scale_env;
     }
     t->target_nm = clampf(carrier, -p->gear_limit_nm, p->gear_limit_nm);
-    ramp_to(&t->carrier_nm, t->target_nm, HIP_GENTLE_TORQUE_SLEW_NM_S * dt);
+    float slew_nm_s = HIP_GENTLE_TORQUE_SLEW_NM_S;
+    if (fsm->state == HIP_GENTLE_STEADY && fsm->early_peak_armed &&
+        fabsf(t->target_nm) < fabsf(t->carrier_nm)) {
+        slew_nm_s = HIP_GENTLE_EARLY_STOP_SLEW_NM_S;
+    } else if (fabsf(t->target_nm) > fabsf(t->carrier_nm) &&
+               t->target_nm * t->carrier_nm >= 0.0f) {
+        float eff_peak_nm = p->gear_limit_nm * amp_scale_eff;
+        float dy_align = fmaxf(t->target_nm >= 0.0f ? fsm->dy_ma : -fsm->dy_ma, 0.0f);
+        float y_align = t->target_nm >= 0.0f ? y_deg : -y_deg;
+        float y_trail = fmaxf(-y_align, 0.0f);
+        float w_eff = fmaxf(HIP_GENTLE_AFO_MIN_OMEGA_RAD_S,
+                            s->afo.omega_filt > 1.0f ? s->afo.omega_filt : s->afo.omega);
+        float y_term = HIP_GENTLE_RISE_SLEW_TRAIL_GAIN * y_trail * w_eff;
+        float v_sig = sqrtf(dy_align * dy_align + y_term * y_term);
+        float env_tau = v_sig > t->rise_vel_env_deg_s ? HIP_GENTLE_RISE_SLEW_ENV_RISE_TAU_S
+                                                      : HIP_GENTLE_RISE_SLEW_ENV_FALL_TAU_S;
+        t->rise_vel_env_deg_s += dt / (env_tau + dt) * (v_sig - t->rise_vel_env_deg_s);
+        unsigned rise_side = t->target_nm >= 0.0f ? 0U : 1U;
+        float cur_ref_deg = fsm->last_peak_deg[rise_side] > 0.0f
+            ? fsm->last_peak_deg[rise_side] : fsm->reference_peak_deg[rise_side];
+        float ref_deg = clampf(cur_ref_deg, HIP_GENTLE_RISE_SLEW_REF_MIN_DEG,
+                               rise_slew_ref_cap_deg(w_eff, HIP_GENTLE_RISE_SLEW_REF_WALK_MAX_DEG));
+        float v_full = fmaxf(ref_deg * w_eff * HIP_GENTLE_RISE_SLEW_FULL_W_GAIN, 1e-4f);
+        float u_v = clampf((t->rise_vel_env_deg_s / v_full - HIP_GENTLE_RISE_SLEW_MIN_W_RATIO) /
+                           fmaxf(1.0f - HIP_GENTLE_RISE_SLEW_MIN_W_RATIO, 1e-4f),
+                           0.0f, 1.0f);
+        float u_s = u_v * u_v * (3.0f - 2.0f * u_v);
+        float min_slew = fminf(fmaxf(HIP_GENTLE_RISE_SLEW_MIN_NM_S,
+                                     HIP_GENTLE_RISE_SLEW_MIN_RATIO_S * eff_peak_nm),
+                               HIP_GENTLE_TORQUE_SLEW_NM_S);
+        float max_slew = fmaxf(min_slew,
+                               fminf(HIP_GENTLE_RISE_SLEW_MAX_RATIO_S * eff_peak_nm,
+                                     HIP_GENTLE_TORQUE_SLEW_NM_S));
+        float u_yr = clampf((y_align / ref_deg - HIP_GENTLE_RISE_REL_RATIO_LO) /
+                            fmaxf(HIP_GENTLE_RISE_REL_RATIO_HI - HIP_GENTLE_RISE_REL_RATIO_LO, 1e-4f),
+                            0.0f, 1.0f);
+        float eff_sc = fmaxf(t->rise_start_scale, u_yr * u_yr * (3.0f - 2.0f * u_yr));
+        slew_nm_s = clampf(min_slew + (max_slew - min_slew) * u_s * eff_sc,
+                           min_slew, HIP_GENTLE_TORQUE_SLEW_NM_S);
+    }
+    ramp_to(&t->carrier_nm, t->target_nm, slew_nm_s * dt);
 }
 
 void hip_gentle_default_parameters(hip_gentle_parameters_t *p)
@@ -1169,6 +1370,8 @@ void hip_gentle_reset(hip_gentle_assist_t *s)
     fsm_reset_to_idle(&s->fsm, &s->afo, 0.0);
     s->torque.gear_ramp_nm = s->torque.amplitude_nm = p.gear_limit_nm;
     s->torque.resp_ramp = HIP_GENTLE_RESP_RAMP_INIT;
+    s->torque.early_stop_fade_scale = 1.0f;
+    s->torque.rise_start_scale = 1.0f;
     s->fsm.reason = HIP_GENTLE_WAITING_CROSSING;
 }
 
@@ -1334,6 +1537,41 @@ static bool update(hip_gentle_assist_t *s, double l, double r, double vl, double
                                     fmaxf(HIP_GENTLE_AFO_FREEZE_FULL_DEG_S - HIP_GENTLE_AFO_FREEZE_MIN_DEG_S, 1e-4f),
                                     0.0f, 1.0f);
                 afo_dt = dt * (u_mv * u_mv * (3.0f - 2.0f * u_mv));
+            }
+        }
+        /* 瞬态相平面软锁相与步频前馈：屏蔽双支撑期低速停顿且稳态 24°/28° 死区内不干预；突发加/减速超出死区时温和调速并前馈修正 omega */
+        if (s->afo.enabled && s->fsm.state == HIP_GENTLE_STEADY && afo_dt > 0.0f) {
+            float w_eff = fmaxf(HIP_GENTLE_AFO_MIN_OMEGA_RAD_S,
+                                s->afo.omega_filt > 1.0f ? s->afo.omega_filt : s->afo.omega);
+            float y_c_rad = signal_rad - s->afo.alpha0;
+            float v_c_rad = (s->fsm.dy_ma * HIP_DEG_TO_RAD) / w_eff;
+            float r_geo = sqrtf(y_c_rad * y_c_rad + v_c_rad * v_c_rad);
+            unsigned cur_side = s->fsm.evt < 4 ? 0U : 1U;
+            float side_ref_rad = fmaxf(s->fsm.reference_peak_deg[cur_side],
+                                       s->fsm.last_peak_deg[cur_side]) * HIP_DEG_TO_RAD;
+            float ref_r = fmaxf(fmaxf(fmaxf(0.0f, s->afo.alpha[0]), side_ref_rad),
+                                HIP_GENTLE_ENERGY_MIN_REF_DEG * HIP_DEG_TO_RAD);
+            if (r_geo >= HIP_GENTLE_PHASE_TRACK_MIN_R_DEG * HIP_DEG_TO_RAD &&
+                fabsf(v_c_rad) >= HIP_GENTLE_PHASE_TRACK_MIN_V_RATIO * r_geo) {
+                float phi_geo = wrap_2pi(atan2f(y_c_rad, v_c_rad));
+                float err_geo = wrap_pm_pi(phi_geo - s->afo.phi[0]);
+                float acc_db = HIP_GENTLE_PHASE_TRACK_ACC_DB_DEG * HIP_DEG_TO_RAD;
+                float dec_db = HIP_GENTLE_PHASE_TRACK_DEC_DB_DEG * HIP_DEG_TO_RAD;
+                if (err_geo > acc_db && r_geo >= HIP_GENTLE_PHASE_TRACK_ACC_MIN_RATIO * ref_r) {
+                    float exc = err_geo - acc_db;
+                    afo_dt *= clampf(1.0f + exc * HIP_GENTLE_PHASE_PACE_ACC_GAIN,
+                                     1.0f, HIP_GENTLE_PHASE_PACE_ACC_MAX);
+                    s->afo.omega = clampf(s->afo.omega + HIP_GENTLE_PHASE_OMEGA_ACC_GAIN * exc * dt,
+                                          HIP_GENTLE_AFO_MIN_OMEGA_RAD_S, HIP_GENTLE_AFO_MAX_OMEGA_RAD_S);
+                    afo_refresh_rates(&s->afo, &s->afo_gains, signal_rad);
+                } else if (err_geo < -dec_db && r_geo >= HIP_GENTLE_PHASE_TRACK_DEC_MIN_RATIO * ref_r) {
+                    float exc = (-err_geo) - dec_db;
+                    afo_dt *= clampf(1.0f - exc * HIP_GENTLE_PHASE_PACE_DEC_GAIN,
+                                     HIP_GENTLE_PHASE_PACE_DEC_MIN, 1.0f);
+                    s->afo.omega = clampf(s->afo.omega - HIP_GENTLE_PHASE_OMEGA_DEC_GAIN * exc * dt,
+                                          HIP_GENTLE_AFO_MIN_OMEGA_RAD_S, HIP_GENTLE_AFO_MAX_OMEGA_RAD_S);
+                    afo_refresh_rates(&s->afo, &s->afo_gains, signal_rad);
+                }
             }
         }
         afo_step(&s->afo, &s->afo_gains, signal_rad, afo_dt);

@@ -23,7 +23,7 @@ extern "C" {
 #define HIP_GENTLE_IDLE_OFFSET_TAU_S       0.50f /* 站立静止零偏慢跟踪时间常数 (s) */
 
 /* ==================== 二、默认助力与波形参数 ==================== */
-#define HIP_GENTLE_DEFAULT_RESPONSE          30.0f   /* 默认响应超前/滞后调节值 [0, 100]（越大越超前，越小越偏向屈曲托举、伸展柔和） */
+#define HIP_GENTLE_DEFAULT_RESPONSE          32.0f   /* 默认响应超前/滞后调节值 [0, 100]（越大越超前，越小越偏向屈曲托举、伸展柔和） */
 #define HIP_GENTLE_DEFAULT_WIDTH             1.04f   /* 升余弦波形占空/脉宽参数 [0.1, 2.0] */
 #define HIP_GENTLE_DEFAULT_ASYMMETRY         (0.00f)/* 升余弦波形非对称偏置 (-1, 1) */
 #define HIP_GENTLE_DEFAULT_WAVE_GAMMA        1.50f   /* 连续幂次软过零指数 [1.0, 3.0]（1.0=原升余弦，>1.0 保持曲线连续无零死区同时柔化过零区、降低下摆负功） */
@@ -42,8 +42,29 @@ extern "C" {
 #define HIP_GENTLE_RESP_RAMP_RATE_S        20.0f /* 响应参数变化追踪斜坡速率 (1/s) */
 #define HIP_GENTLE_INNER_RAMP_S            2.0f  /* 级联内层软启动总时长 (s) */
 #define HIP_GENTLE_OUTER_RAMP_S            1.5f  /* 级联外层软启动总时长 (s) */
-#define HIP_GENTLE_EXIT_RAMP_S             0.08f /* 正常停步/退步线性卸力参考时间 (s) */
+#define HIP_GENTLE_EXIT_RAMP_S             0.05f /* 正常停步/退步线性卸力参考时间 (s) */
+#define HIP_GENTLE_EXIT_SLEW_NM_S          85.0f /* 确认停步/退出线性卸力斜率上限 (N·m/s，仅作用于退出段，不影响正常走路) */
 #define HIP_GENTLE_TORQUE_SLEW_NM_S        60.0f /* 最终输出力矩变化率硬限幅 (N·m/s) */
+#define HIP_GENTLE_RISE_SLEW_FULL_W_GAIN   1.10f /* 上升沿满速爬坡相对步频特征速度 (ω_eff·A_ref) 的自适应倍率（慢走自动降槛保圆顶，快走抬槛压急停） */
+#define HIP_GENTLE_RISE_SLEW_MIN_W_RATIO   0.28f /* 上升沿等效速度归一化下门槛（v_env/(1.10·ω_eff·A_ref) ≤ 0.28 时平滑落底至保底爬坡率） */
+#define HIP_GENTLE_RISE_SLEW_TRAIL_GAIN    2.0f  /* 双腿并拢前(y_align<0)后腿残留角速度等效权重（并拢前保升余弦饱满保形，过零并拢后连续归零） */
+#define HIP_GENTLE_RISE_SLEW_ENV_RISE_TAU_S 0.02f /* 上升沿等效速度包络快升时间常数 (s，正常迈步即时放开，采样率无关) */
+#define HIP_GENTLE_RISE_SLEW_ENV_FALL_TAU_S 0.12f /* 上升沿等效速度包络慢降时间常数 (s，跨过双支撑40-60ms短凹谷防S弯，采样率无关) */
+#define HIP_GENTLE_RISE_SLEW_MAX_RATIO_S   6.0f  /* 上升沿满速爬坡速率相对当前档位有效峰力矩倍率 (1/s，高于余弦自然斜率保波峰圆润) */
+#define HIP_GENTLE_RISE_SLEW_REF_MIN_DEG   20.0f /* 上升沿速度包络参考步幅下限 (deg，保起步与小步幅顺畅爬坡) */
+#define HIP_GENTLE_RISE_SLEW_MIN_RATIO_S   0.85f /* 上升沿保底爬坡速率相对当前档位有效峰力矩倍率 (1/s，防双支撑微波动拉出平阶) */
+#define HIP_GENTLE_RISE_SLEW_MIN_NM_S      3.0f  /* 上升沿柔和爬坡斜率绝对保底下限 (N·m/s，适配低档位平滑起步) */
+#define HIP_GENTLE_RISE_START_MIN_REF_DEG  22.0f /* 半波起力双腿张角门控生效的上一侧参考步幅下限 (deg，保护小碎步不受限) */
+#define HIP_GENTLE_RISE_START_RATIO_LO     0.32f /* 半波起力后腿残留张角比下限（≤0.32 视为双腿已收拢停步波，压至保底爬坡率） */
+#define HIP_GENTLE_RISE_START_RATIO_HI     0.48f /* 半波起力后腿残留张角比上限（≥0.48 为正常迈步，完全不限速） */
+#define HIP_GENTLE_RISE_REL_RATIO_LO       0.45f /* 上升沿前摆安全释放角比下限（若真迈出前摆大步，越过此比值开始平滑释放） */
+#define HIP_GENTLE_RISE_REL_RATIO_HI       0.70f /* 上升沿前摆安全释放角比上限（达到此比值完全恢复正常爬坡速率） */
+#define HIP_GENTLE_RISE_SLEW_WALK_OMEGA_LO_RAD_S 3.80f /* 常规步行/上楼步频上限 (rad/s，约 72 步/分)，此步频下钳制斜率参考防上楼转平地被过压成三角波 */
+#define HIP_GENTLE_RISE_SLEW_WALK_OMEGA_HI_RAD_S 4.50f /* 快走/慢跑步频过渡上限 (rad/s，约 86 步/分)，高于此步频放开大步幅急停参考 */
+#define HIP_GENTLE_RISE_SLEW_REF_WALK_MAX_DEG    36.0f /* 步行步频下上升沿速度与前摆释放参考步幅上限 (deg) */
+#define HIP_GENTLE_RISE_START_REF_WALK_MAX_DEG   42.0f /* 步行步频下半波起力双腿张角门控参考步幅上限 (deg) */
+#define HIP_GENTLE_RISE_SLEW_REF_RUN_MAX_DEG     80.0f /* 快走/慢跑步频下上升沿参考步幅上限 (deg) */
+#define HIP_GENTLE_EARLY_STOP_SLEW_NM_S    100.0f /* 早峰挂起后因果退力卸力斜率上限 (N·m/s，仅用于减力卸荷，不影响正常行走) */
 
 /* ==================== 四、步幅-力矩上限映射（两档回差阶梯） ==================== */
 #define HIP_GENTLE_AMP_LOW_SCALE           0.60f /* 低档（小步幅/慢走/下楼）力矩上限倍率：固定档位的 60% */
@@ -62,7 +83,12 @@ extern "C" {
 #define HIP_GENTLE_ENERGY_AMP_FALL_TAU_S   0.04f /* 瞬时相平面幅值下降快跟时间常数 (s) */
 #define HIP_GENTLE_ENERGY_SCALE_RISE_TAU_S 0.08f /* 能量缩放倍率恢复时间常数 (s) */
 #define HIP_GENTLE_ENERGY_SCALE_FALL_TAU_S 0.04f /* 能量缩放倍率下降时间常数 (s) */
-
+#define HIP_GENTLE_NEG_WORK_V_LO_RAD_S     0.90f /* 在线负功抑制起效的反向角差速度门限 (rad/s，约 52 deg/s) */
+#define HIP_GENTLE_NEG_WORK_V_HI_RAD_S     2.20f /* 在线负功抑制达到最低倍率的反向角差速度门限 (rad/s，约 126 deg/s) */
+#define HIP_GENTLE_NEG_WORK_EMERG_V_RAD_S  1.35f /* 波峰上升沿突发强烈反向顶腿时触发单波锁定压制的角速度门限 (rad/s，约 77 deg/s) */
+#define HIP_GENTLE_NEG_WORK_SCALE_FLOOR    0.20f /* 在线负功抑制最低力矩缩放倍率 */
+#define HIP_GENTLE_NEG_WORK_FALL_TAU_S     0.08f /* 负功抑制下降平滑时间常数 (s) */
+#define HIP_GENTLE_NEG_WORK_RISE_TAU_S     0.10f /* 负功抑制恢复平滑时间常数 (s) */
 
 /* ==================== 五、五谐波 AFO 振荡器参数 ==================== */
 #define HIP_GENTLE_AFO_SUBSTEPS            5U     /* 单帧控制周期内部积分细分步数 */
@@ -73,8 +99,24 @@ extern "C" {
 #define HIP_GENTLE_AFO_MIN_OMEGA_RAD_S     2.0f   /* AFO 角频率安全下限 (rad/s，约 38 步/分) */
 #define HIP_GENTLE_AFO_MAX_OMEGA_RAD_S     12.5f  /* AFO 角频率安全上限 (rad/s) */
 #define HIP_GENTLE_AFO_FILTER_TAU_S        0.126f /* 步频与特征速度低通滤波时间常数 (s) */
-#define HIP_GENTLE_AFO_ANCHOR_MIN_RATIO    0.75f  /* 过零重锚允许单步降频最小倍率 */
-#define HIP_GENTLE_AFO_ANCHOR_MAX_RATIO    1.30f  /* 过零重锚允许单步升频最大倍率 */
+#define HIP_GENTLE_AFO_ANCHOR_MIN_RATIO    0.55f  /* 过零重锚允许单步降频最小倍率 */
+#define HIP_GENTLE_AFO_ANCHOR_MAX_RATIO    1.75f  /* 过零重锚允许单步升频最大倍率 */
+#define HIP_GENTLE_AFO_ANCHOR_WEIGHT       0.70f  /* 过零/波峰重锚向实测步频靠拢的融合权重 */
+#define HIP_GENTLE_AFO_PEAK_ANCHOR_MIN_DEG 15.0f  /* 允许在非早峰波峰处用峰-峰半周期重锚步频的最小角差幅值 (deg) */
+#define HIP_GENTLE_AFO_ANCHOR_SHRINK_RATIO     0.85f /* 实测步幅低于参考步幅该比例时视为缩步，收紧重锚升频上限 */
+#define HIP_GENTLE_AFO_ANCHOR_SHRINK_MAX_RATIO 1.05f /* 缩步期间过零/波峰重锚允许的最大升频倍率（防收脚误加速） */
+#define HIP_GENTLE_PHASE_TRACK_ACC_DB_DEG     24.0f /* 加速瞬态相平面软锁相死区 (deg，避开正常步态非正弦波动) */
+#define HIP_GENTLE_PHASE_TRACK_DEC_DB_DEG     28.0f /* 减速瞬态相平面软锁相死区 (deg，防慢走双支撑拖慢失真) */
+#define HIP_GENTLE_PHASE_TRACK_MIN_R_DEG      12.0f /* 启用相平面瞬态软锁相的最小相平面半径 (deg) */
+#define HIP_GENTLE_PHASE_TRACK_MIN_V_RATIO    0.35f /* 启用相平面软锁相的最小归一化速度占比 |v_c|/r_geo（屏蔽双支撑期低速停顿） */
+#define HIP_GENTLE_PHASE_TRACK_ACC_MIN_RATIO  0.70f /* 加速前追所需的最小相平面幅值比（避开早峰停步塌缩区） */
+#define HIP_GENTLE_PHASE_TRACK_DEC_MIN_RATIO  0.45f /* 减速缓等所需的最小相平面幅值比 */
+#define HIP_GENTLE_PHASE_PACE_ACC_GAIN        1.8f  /* 加速瞬态相平面超前误差对 AFO 积分步速的加速增益 */
+#define HIP_GENTLE_PHASE_PACE_ACC_MAX         1.80f /* 加速瞬态 AFO 积分步速最大倍率 */
+#define HIP_GENTLE_PHASE_PACE_DEC_GAIN        0.8f  /* 减速瞬态相平面滞后误差对 AFO 积分步速的缓行增益 */
+#define HIP_GENTLE_PHASE_PACE_DEC_MIN         0.80f /* 减速瞬态 AFO 积分步速最小倍率（保持平稳推进，杜绝过零零力矩空档） */
+#define HIP_GENTLE_PHASE_OMEGA_ACC_GAIN       4.0f  /* 加速瞬态相平面超前误差对 AFO 角频率的前馈增益 (rad/s^2 per rad) */
+#define HIP_GENTLE_PHASE_OMEGA_DEC_GAIN       3.0f  /* 减速瞬态相平面滞后误差对 AFO 角频率的制动增益 (rad/s^2 per rad) */
 #define HIP_GENTLE_GEO_PHASE_PULL_ALPHA    0.02f  /* 减速段可选几何相位柔性牵引权重 */
 
 /* ==================== 六、八特征点与五状态机时序门限 ==================== */
@@ -125,20 +167,35 @@ extern "C" {
 #define HIP_GENTLE_ABRUPT_SHRINK_PEAK_DEG     20.0f /* 单半步突发坍缩直切共振的峰值上限 (deg) */
 #define HIP_GENTLE_ABRUPT_SHRINK_PEAK_RATIO   0.62f /* 单半步突发坍缩相对同侧参考峰值比例 */
 #define HIP_GENTLE_ABRUPT_SHRINK_HALF_RATIO   0.65f /* 单半步突发坍缩相对参考半周期比例 */
+#define HIP_GENTLE_ABRUPT_STOP_PEAK_DEG       10.0f /* 单半步缩幅缩时峰值低于此值视为零位附近干净停步，按早峰冷却处理而非共振死锁 (deg) */
+#define HIP_GENTLE_RESONANCE_RECOVER_HOLD_S   0.50f /* 共振冷却态允许按完整正常步态周期解锁前的最短零力矩保持时长 (s) */
+#define HIP_GENTLE_RESONANCE_RECOVER_PEAK_DEG 24.0f /* 共振冷却态识别正常恢复步态的单半步最小角差峰值 (deg) */
+#define HIP_GENTLE_RESONANCE_RECOVER_HALF_S   0.40f /* 共振冷却态识别正常恢复步态的单半步最短半周期 (s) */
+#define HIP_GENTLE_RESONANCE_RECOVER_HALVES   2U    /* 共振冷却态自动解锁所需的连续正常半步数（2=1个完整步态周期） */
 #define HIP_GENTLE_REF_ADAPT_ALPHA            0.15f /* 正常步幅与半周期参考值的指数更新系数 */
 #define HIP_GENTLE_EARLY_STOP_ENABLE          true  /* true=开启早峰回落停步快退（识别半步刹车后收腿） */
 #define HIP_GENTLE_EARLY_STOP_MIN_REF_DEG     28.0f /* 启用早峰停步判定的同侧参考步幅下限 (deg) */
 #define HIP_GENTLE_EARLY_STOP_MAX_PEAK_DEG    33.0f /* 触发早峰挂起的本次峰值角差上限 (deg) */
+#define HIP_GENTLE_EARLY_STOP_SOFT_PEAK_DEG   23.0f /* 常规早峰停步 (< 65% 参考步幅) 的峰值上限 (deg，避开平地转下楼正常第一步误断) */
+#define HIP_GENTLE_EARLY_STOP_HIGH_PEAK_RATIO 0.45f /* 23~33 deg 中大峰值仅在相对参考步幅极端骤降低于此比例时允许早峰挂起 */
 #define HIP_GENTLE_EARLY_STOP_PEAK_RATIO      0.65f /* 触发早峰挂起相对同侧参考峰值的比例上限 */
+#define HIP_GENTLE_EARLY_STOP_PREV_RATIO      0.78f /* 早峰挂起同时要求低于同侧上一步峰值的比例上限（防稳态中小步幅下楼被陈旧大参考误杀） */
 #define HIP_GENTLE_EARLY_STOP_PHASE_LEAD_DEG  18.0f /* 触峰相对 90/270 deg 的最小提前相位角 (deg) */
-#define HIP_GENTLE_EARLY_STOP_SEVERE_RATIO    0.45f /* 单半步严重缩幅（相对参考峰值）放宽相位提前门槛的比例上限 */
-#define HIP_GENTLE_EARLY_STOP_SEVERE_LEAD_DEG 5.0f  /* 单半步严重缩幅时所需的最小提前相位角 (deg) */
+#define HIP_GENTLE_EARLY_STOP_SEVERE_RATIO    0.50f /* 单半步严重缩幅（相对参考峰值）放宽相位提前门槛的比例上限 */
+#define HIP_GENTLE_EARLY_STOP_SEVERE_LEAD_DEG 3.0f  /* 单半步严重缩幅时所需的最小提前相位角 (deg) */
 #define HIP_GENTLE_COLLAPSE_PEAK_RATIO        0.55f /* 连续两半步大幅缩幅（不要求缩时）的相对参考峰值比例上限 */
 #define HIP_GENTLE_COLLAPSE_MAX_PEAK_DEG      20.0f /* 连续大幅缩幅兜底共振冷却的单半步峰值上限 (deg，避开正常大步转小步连走) */
 #define HIP_GENTLE_COLLAPSE_CONFIRM_HALVES    2U    /* 连续大幅缩幅触发共振冷却的半步数门槛 */
 #define HIP_GENTLE_EARLY_STOP_FALL_DEG        6.0f  /* 早峰挂起后确认收腿退出所需的角差回落量 (deg) */
 #define HIP_GENTLE_EARLY_STOP_STILL_S         0.10f /* 早峰挂起后双腿真静止确认停步退出时长 (s) */
-#define HIP_GENTLE_EARLY_STOP_COOLDOWN_S      0.50f /* 早峰停步退出后的最短冷却防反抽时长 (s) */
+#define HIP_GENTLE_EARLY_STOP_COOLDOWN_S      0.10f /* 早峰停步卸力归零后的最短过零冷却时长 (s，配合停后回弹门控既支持并脚调步快速重入，又阻断高频反抽) */
+#define HIP_GENTLE_EARLY_STOP_REBOUND_GUARD_S    0.80f /* 早峰停步退出后启用首步高频/小幅回弹门控的观察窗口 (s) */
+#define HIP_GENTLE_EARLY_STOP_REBOUND_MIN_HALF_S 0.50f /* 早峰退步窗口内允许进入 LOCK_IN 的最小正常首步半周期 (s，低于 0.50 s 即 >120 步/分视为停后高频回弹) */
+#define HIP_GENTLE_EARLY_STOP_REBOUND_MIN_PEAK_DEG 15.0f /* 早峰退步窗口内允许进入 LOCK_IN 的最小首步峰值角差 (deg，与窄站姿门限对齐) */
+#define HIP_GENTLE_EARLY_STOP_REBOUND_COOLDOWN_S 0.45f /* 门控拦截停后高频/小幅回弹后重新施加的防反抽冷却时长 (s) */
+#define HIP_GENTLE_EARLY_STOP_REBOUND_DEG     2.0f  /* 早峰挂起后角差继续超出原早峰该裕度即解除挂起 (deg，防中途犹豫/双峰残留误退) */
+#define HIP_GENTLE_EARLY_STOP_EXPIRE_LAG_DEG  45.0f /* AFO 内部相位越过该波峰超过该角度后解除早峰挂起并补记峰值 (deg) */
+#define HIP_GENTLE_EARLY_STOP_FADE_TAU_S      0.03f /* 早峰挂起期间因果柔顺退力时间常数 (s) */
 
 typedef enum {
     HIP_GENTLE_IDLE, HIP_GENTLE_FIRST_STEP, HIP_GENTLE_LOCK_IN, HIP_GENTLE_STEADY,
@@ -250,13 +307,21 @@ typedef struct {
     float early_peak_deg, early_peak_ref_deg; // 挂起时实测峰值与同侧参考步幅 (deg)
     float last_peak_deg[2]; // 分侧记录最近一次正常 STEADY 峰值 (deg)，防止短距步行 reference_peak_deg 滞后
     float cooldown_min_s; // 普通冷却态允许过零回 IDLE 前的最短保持时长 (s)
+    float last_observed_peak_deg; /* 最近一次过零半周期观测记录的半波峰值 (deg) */
+    double cd_half_start_ts; /* 冷却态当前半波过零起始时间戳 (s) */
+    float cd_half_peak_deg; /* 冷却态当前半波观测到的最大角差幅值 (deg) */
+    uint8_t cd_good_halves; /* 冷却态连续观测到的正常幅值与正常半周期半步计数 */
+    double early_stop_ts; /* 最近一次早峰停步/零位小幅停步退出时间戳 (s)，跨 COOLDOWN→IDLE→FIRST_STEP 保留用于停后回弹门控 */
+    bool early_stop_ts_valid; /* early_stop_ts 是否有效 */
 } hip_gentle_fsm_t;
 
 typedef struct {
     float gear_ramp_nm, prev_zero_sig, resp_ramp;
     float ramp_inner, ramp_outer, amplitude_nm, carrier_nm, target_nm, release_rate_nm_s;
     float amp_scale_latched, energy_scale_latched, prev_wave_shape;
-    bool amp_scale_valid;
+    float neg_work_scale, neg_work_latched;
+    float early_stop_fade_scale, rise_vel_env_deg_s, rise_start_scale;
+    bool amp_scale_valid, neg_work_lobe_locked;
 } hip_gentle_torque_t;
 
 typedef struct {
