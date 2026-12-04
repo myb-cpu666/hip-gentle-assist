@@ -66,15 +66,7 @@ extern "C" {
 #define HIP_GENTLE_RISE_SLEW_REF_RUN_MAX_DEG     80.0f /* 快走/慢跑步频下上升沿参考步幅上限 (deg) */
 #define HIP_GENTLE_EARLY_STOP_SLEW_NM_S    100.0f /* 早峰挂起后因果退力卸力斜率上限 (N·m/s，仅用于减力卸荷，不影响正常行走) */
 
-/* ==================== 四、步幅-力矩上限映射（两档回差阶梯） ==================== */
-#define HIP_GENTLE_AMP_LOW_SCALE           0.60f /* 低档（小步幅/慢走/下楼）力矩上限倍率：固定档位的 60% */
-#define HIP_GENTLE_AMP_HIGH_SCALE          1.00f /* 高档（正常/大步幅）力矩上限倍率：固定档位的 100% */
-#define HIP_GENTLE_AMP_HIGH_UP_DEG         43.0f /* 低档→高档升档双侧实测角差均峰阈值 (deg) */
-#define HIP_GENTLE_AMP_LOW_DOWN_DEG        40.0f /* 高档→低档降档双侧实测角差均峰阈值 (deg，留 3° 回差，配合高档满力矩自身对步幅的助推放大效应，既防乒乓又确保缩步可顺利降回低档) */
-#define HIP_GENTLE_AMP_FAST_DOWN_DROP_DEG  6.0f  /* 高档同侧步幅较上次骤降且低于降档阈值时触发一步快降的最小降幅 (deg) */
-#define HIP_GENTLE_AMP_CONF_RISE_TAU_S     0.15f /* 步幅增大时上限置信度慢升滤波时间常数 (s) */
-#define HIP_GENTLE_AMP_CONF_FALL_TAU_S     0.06f /* 步幅减小时上限置信度快降滤波时间常数 (s) */
-#define HIP_GENTLE_AMP_ZERO_CROSS_LATCH    true  /* true=仅在波形过零点锁存步幅上限（单半步保形），false=逐帧实时缩放 */
+/* ==================== 四、停步能量塌缩与在线负功保护 ==================== */
 #define HIP_GENTLE_ENERGY_MIN_REF_DEG      10.0f /* 相平面步幅能量比参考幅值下限 (deg) */
 #define HIP_GENTLE_ENERGY_RATIO_HI         0.48f /* 相平面步幅能量比开始平滑衰减门槛（>=此值不衰减，避开正常缩步区间以免误切陷波） */
 #define HIP_GENTLE_ENERGY_RATIO_LO         0.20f /* 相平面步幅能量比达到最低倍率门槛 */
@@ -221,8 +213,6 @@ typedef struct {
     float afo_phase_offset_rad; // §4.1 输出相位偏置，默认 0
     bool extended_timing, geometric_phase_pull; // §5.2 扩展时限和可选几何牵引
     bool reversal_envelope; // 可选角差退缩包络；舒缓默认只观测
-    float amp_scale_min_rad, amp_scale_full_rad; // 步幅两档上限的降档/升档角差幅值回差阈值 (rad)
-    bool amp_zero_cross_latch; // true=波形过零点锁存步幅上限，保持单半步曲线形状不变
     bool early_stop_enable; // true=开启早峰回落停步快退（半步刹车回落时提前退出并短暂冷却）
 } hip_gentle_parameters_t;
 
@@ -290,9 +280,7 @@ typedef struct {
     float scale_env, lockin_gain;
     float rise_ref_deg_s, fall_ref_deg_s;
     float dyn_to_coeff;
-    float amp_confidence;
-    uint8_t amp_tier; // 当前步幅细分档位 (0=低档40%, 1=高档100%)
-    float recent_peak_rad; // 最近实测半步摆幅峰值 (rad)，用于步幅上限快降慢升
+    float recent_peak_rad; // 最近实测半步摆幅峰值 (rad)，用于相平面能量基准与缩步步频重锚
     float phase_amp_filt_rad, scale_energy; // 相平面瞬时步幅低通估计 (rad) 与步幅能量塌缩平滑倍率
     bool abrupt_shrink_resonance; // 单半步突发大幅缩幅+缩时共振标志
     uint8_t collapse_halves; // 连续大幅缩幅（不要求缩时）的半步计数
@@ -318,10 +306,10 @@ typedef struct {
 typedef struct {
     float gear_ramp_nm, prev_zero_sig, resp_ramp;
     float ramp_inner, ramp_outer, amplitude_nm, carrier_nm, target_nm, release_rate_nm_s;
-    float amp_scale_latched, energy_scale_latched, prev_wave_shape;
+    float energy_scale_latched, prev_wave_shape;
     float neg_work_scale, neg_work_latched;
     float early_stop_fade_scale, rise_vel_env_deg_s, rise_start_scale;
-    bool amp_scale_valid, neg_work_lobe_locked;
+    bool wave_lobe_valid, neg_work_lobe_locked;
 } hip_gentle_torque_t;
 
 typedef struct {
